@@ -61,6 +61,7 @@ class HostService : Service() {
             val h = s.announce["x-nv-video[0].clientViewportHt"]?.toIntOrNull() ?: s.height
             val fps = s.announce["x-nv-video[0].maxFPS"]?.toIntOrNull() ?: s.fps
             applyStreamConfig(w, h, fps)
+            http.audio.onAnnounce(s)
         }
         http.video.onClientReady = { encoder?.requestKeyFrame() }
         http.control.onIdrRequest = {
