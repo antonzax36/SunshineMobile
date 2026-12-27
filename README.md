@@ -1,3 +1,5 @@
+MY FORK JUST FIXED THE STRACHED VIDEO BUG
+
 # Sunshine Mobile
 
 Turn an Android phone or tablet into a Moonlight host. No PC and no root needed.
