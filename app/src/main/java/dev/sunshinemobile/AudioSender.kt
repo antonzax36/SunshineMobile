@@ -17,12 +17,14 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.net.SocketAddress
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 /*
- * Owns UDP 48000. Learns the client's address from its ping packets, then captures the
- * phone's playback audio (AudioPlaybackCapture, API 29+), encodes it as stereo Opus and sends
- * it as RTP (payload type 97), one Opus frame per packet. No encryption, no FEC.
- * Apps that forbid audio capture (allowAudioPlaybackCapture=false) are silent.
+ * Owns UDP 48000. Captures playback audio (AudioPlaybackCapture), encodes stereo Opus
+ * and sends RTP (PT 97). Matches Moonlight's negotiated encryption mode:
+ * plaintext when encryptionEnabled bit 4 is 0, AES-128-CBC when bit 4 is set.
  */
 class AudioSender(private val bindPort: Int, private val ctx: Context) : UdpProbe(bindPort, "audio") {
     @Volatile private var active = false
@@ -33,6 +35,12 @@ class AudioSender(private val bindPort: Int, private val ctx: Context) : UdpProb
     @Volatile private var resetSeq = false
     private var capture: Thread? = null
     private var pings = 0
+
+    fun onAnnounce(session: LaunchSession) {
+        val enc = session.announce["x-ss-general.encryptionEnabled"]?.trim()?.toIntOrNull() ?: 0
+        SessionLog.add("AUDIO negotiated encryptionEnabled=$enc (encrypt=${(enc and 4) != 0})")
+        resetSeq = true
+    }
 
     override fun start() {
         active = true
@@ -84,7 +92,6 @@ class AudioSender(private val bindPort: Int, private val ctx: Context) : UdpProb
         capture = Thread({ captureLoop(mp) }, "audio-capture").also { it.start() }
     }
 
-    /* Opus frame length in ms, as requested by the client in ANNOUNCE (default 5). */
     private fun packetMs(): Int {
         val v = StreamSession.current?.announce?.get("x-nv-aqos.packetDuration")?.trim()?.toIntOrNull() ?: 5
         return if (v == 5 || v == 10 || v == 20) v else 5
@@ -98,7 +105,7 @@ class AudioSender(private val bindPort: Int, private val ctx: Context) : UdpProb
             return
         }
         val ms = packetMs()
-        val frame = 48 * ms              // samples per channel
+        val frame = 48 * ms              // samples per channel (240 for 5ms @ 48kHz)
         val shorts = frame * 2           // interleaved stereo
         var rec: AudioRecord? = null
         try {
@@ -128,12 +135,17 @@ class AudioSender(private val bindPort: Int, private val ctx: Context) : UdpProb
             enc.setSignalType(OpusSignal.OPUS_SIGNAL_MUSIC)
             enc.setComplexity(4)
 
+            val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+            val iv = ByteArray(16)
+            var lastSession: LaunchSession? = null
+            var keySpec: SecretKeySpec? = null
+
             rec.startRecording()
             SessionLog.add("AUDIO capture started: ${ms}ms Opus frames, ${AppSettings.int(ctx, AppSettings.AUDIO_KBPS, 96)} kbps")
 
             val pcm = ShortArray(shorts)
             val opus = ByteArray(1275)
-            val pkt = ByteArray(12 + 1275)
+            val pkt = ByteArray(12 + 1296)
             var seq = 0
             var ts = 0
             var sent = 0L
@@ -159,7 +171,20 @@ class AudioSender(private val bindPort: Int, private val ctx: Context) : UdpProb
                 val len = enc.encode(pcm, 0, frame, opus, 0, opus.size)
                 if (len <= 0) continue
                 val to = client ?: continue
-                if (resetSeq) { resetSeq = false; seq = 0; ts = 0 }
+                val session = StreamSession.current ?: continue
+                if (session.announce.isEmpty()) continue
+
+                if (session !== lastSession) {
+                    lastSession = session
+                    keySpec = SecretKeySpec(session.rikey, "AES")
+                    seq = 0
+                    ts = 0
+                    resetSeq = false
+                } else if (resetSeq) {
+                    resetSeq = false
+                    seq = 0
+                    ts = 0
+                }
 
                 pkt[0] = 0x80.toByte()
                 pkt[1] = 97
@@ -167,16 +192,33 @@ class AudioSender(private val bindPort: Int, private val ctx: Context) : UdpProb
                 pkt[4] = (ts shr 24).toByte(); pkt[5] = (ts shr 16).toByte()
                 pkt[6] = (ts shr 8).toByte(); pkt[7] = ts.toByte()
                 pkt[8] = 0; pkt[9] = 0; pkt[10] = 0; pkt[11] = 0
-                System.arraycopy(opus, 0, pkt, 12, len)
+
+                val encFlags = session.announce["x-ss-general.encryptionEnabled"]?.trim()?.toIntOrNull() ?: 0
+                val payloadLen = if ((encFlags and 4) != 0 && keySpec != null) {
+                    val ivVal = session.rikeyId + (seq and 0xFFFF)
+                    iv[0] = (ivVal ushr 24).toByte()
+                    iv[1] = (ivVal ushr 16).toByte()
+                    iv[2] = (ivVal ushr 8).toByte()
+                    iv[3] = ivVal.toByte()
+                    cipher.init(Cipher.ENCRYPT_MODE, keySpec, IvParameterSpec(iv))
+                    cipher.doFinal(opus, 0, len, pkt, 12)
+                } else {
+                    System.arraycopy(opus, 0, pkt, 12, len)
+                    len
+                }
+
                 try {
-                    udp?.send(DatagramPacket(pkt, 12 + len, to))
+                    udp?.send(DatagramPacket(pkt, 12 + payloadLen, to))
                 } catch (e: Exception) {
                     SessionLog.add("AUDIO send error: $e")
                 }
                 seq = (seq + 1) and 0xFFFF
-                ts += ms
+                ts += frame
                 sent++
-                if (sent == 1L || sent % 1000 == 0L) { SessionLog.add("AUDIO packets sent: $sent, loudest sample since last = $peak (0 = silence)"); peak = 0 }
+                if (sent == 1L || sent % 1000 == 0L) {
+                    SessionLog.add("AUDIO packets sent: $sent, loudest sample since last = $peak (0 = silence)")
+                    peak = 0
+                }
             }
         } catch (e: Exception) {
             SessionLog.add("AUDIO capture error: $e")
