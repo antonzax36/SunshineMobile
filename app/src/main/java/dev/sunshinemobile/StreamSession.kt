@@ -125,11 +125,12 @@ class RtspServer {
         when (method) {
             "OPTIONS" -> reply(out, 200, "OK", cseq)
             "DESCRIBE" -> {
+                // Bit 4 (ENCFLG_AUDIO) advertises AES-128-CBC audio encryption negotiation.
                 val sdp = buildString {
-                    append("a=x-ss-general.featureFlags:0\n")
-                    append("a=x-ss-general.encryptionSupported:0\n")
-                    append("a=x-ss-general.encryptionRequested:0\n")
-                    append("a=fmtp:97 surround-params=21101\n")
+                    append("a=x-ss-general.featureFlags:0\r\n")
+                    append("a=x-ss-general.encryptionSupported:4\r\n")
+                    append("a=x-ss-general.encryptionRequested:0\r\n")
+                    append("a=fmtp:97 surround-params=21101\r\n")
                 }
                 reply(out, 200, "OK", cseq, payload = sdp)
             }
@@ -183,7 +184,6 @@ class RtspServer {
     companion object { const val PORT = 48010 }
 }
 
-/* Logs the first few UDP packets on a port so we can see what Moonlight sends (stage 2 input). */
 open class UdpProbe(private val port: Int, private val name: String) {
     @Volatile private var running = false
     private var sock: DatagramSocket? = null
