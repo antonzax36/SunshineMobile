@@ -15,10 +15,8 @@ import android.view.accessibility.AccessibilityNodeInfo
 
 /*
  * Injects the remote client's input into this phone without root.
- *  - Touch / left mouse button: a continuous stroke that follows the pointer in real time
- *    (chained short gesture segments), so press, hold and drag happen while you do them.
- *  - Wheel = quick swipe. Right/middle click = Back/Home (optional, see Settings).
- *  - Keyboard / text -> ACTION_SET_TEXT on the focused field.
+ * Maps stream coordinates through the active letterbox/pillarbox viewport so
+ * taps and drags land accurately in both portrait and landscape orientations.
  */
 class InputAccessibilityService : AccessibilityService() {
     private val main = Handler(Looper.getMainLooper())
@@ -67,11 +65,46 @@ class InputAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
     override fun onInterrupt() {}
 
-    @Suppress("DEPRECATION")
     private fun refreshSize() {
+        val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        if (Build.VERSION.SDK_INT >= 30) {
+            val b = wm.maximumWindowMetrics.bounds
+            if (b.width() > 0 && b.height() > 0) {
+                sw = b.width()
+                sh = b.height()
+                return
+            }
+        }
+        @Suppress("DEPRECATION")
         val dm = DisplayMetrics()
-        (getSystemService(WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(dm)
+        @Suppress("DEPRECATION")
+        wm.defaultDisplay.getRealMetrics(dm)
         if (dm.widthPixels > 0 && dm.heightPixels > 0) { sw = dm.widthPixels; sh = dm.heightPixels }
+    }
+
+    /*
+     * Converts normalized coordinates across the full video stream (0..1, including
+     * black letterbox/pillarbox bars) into physical host screen pixels.
+     */
+    private fun mapStreamPoint(u: Float, v: Float) {
+        refreshSize()
+        val vw = HostService.stats.width.toFloat()
+        val vh = HostService.stats.height.toFloat()
+        if (vw > 0f && vh > 0f && sw > 0 && sh > 0) {
+            val scale = minOf(vw / sw, vh / sh)
+            val contentW = sw * scale
+            val contentH = sh * scale
+            val offsetX = (vw - contentW) / 2f
+            val offsetY = (vh - contentH) / 2f
+            val px = u * vw
+            val py = v * vh
+            cx = (px - offsetX) / scale
+            cy = (py - offsetY) / scale
+        } else {
+            cx = u * sw
+            cy = v * sh
+        }
+        clampCursor()
     }
 
     private fun si(key: String, def: Int) = AppSettings.int(applicationContext, key, def)
@@ -82,8 +115,8 @@ class InputAccessibilityService : AccessibilityService() {
     private fun clampY(v: Float): Float { val m = margin(); return v.coerceIn(m, (sh - m).coerceAtLeast(m)) }
 
     private fun clampCursor() {
-        cx = cx.coerceIn(0f, sw - 1f)
-        cy = cy.coerceIn(0f, sh - 1f)
+        cx = cx.coerceIn(0f, (sw - 1).coerceAtLeast(0).toFloat())
+        cy = cy.coerceIn(0f, (sh - 1).coerceAtLeast(0).toFloat())
     }
 
     private fun log(s: String) { if (logs++ < 80) SessionLog.add("INPUT $s") }
@@ -91,6 +124,7 @@ class InputAccessibilityService : AccessibilityService() {
     // ---- pointer ---------------------------------------------------------
 
     fun moveRel(dx: Int, dy: Int) = main.post {
+        refreshSize()
         val k = si(AppSettings.POINTER, 100) / 100f
         cx += dx * k; cy += dy * k; clampCursor()
         onMoved()
@@ -98,9 +132,7 @@ class InputAccessibilityService : AccessibilityService() {
 
     fun moveAbs(x: Int, y: Int, refW: Int, refH: Int) = main.post {
         if (refW > 0 && refH > 0) {
-            cx = x * sw.toFloat() / refW
-            cy = y * sh.toFloat() / refH
-            clampCursor()
+            mapStreamPoint(x.toFloat() / refW, y.toFloat() / refH)
             onMoved()
         }
     }
@@ -119,12 +151,12 @@ class InputAccessibilityService : AccessibilityService() {
         when (type) {
             0x01 -> if (touchId == -1) {
                 touchId = id
-                cx = nx * sw; cy = ny * sh; clampCursor()
+                mapStreamPoint(nx, ny)
                 setDown(true)
             }
-            0x03 -> if (id == touchId) { cx = nx * sw; cy = ny * sh; clampCursor(); onMoved() }
+            0x03 -> if (id == touchId) { mapStreamPoint(nx, ny); onMoved() }
             0x02 -> if (id == touchId) {
-                cx = nx * sw; cy = ny * sh; clampCursor()
+                mapStreamPoint(nx, ny)
                 touchId = -1
                 setDown(false)
             }
@@ -143,11 +175,6 @@ class InputAccessibilityService : AccessibilityService() {
         reconcile()
     }
 
-    /*
-     * Keeps the system's finger in sync with the remote pointer. Every stroke we start is
-     * always ended: if the pointer is released while a segment is running, the release is
-     * sent as soon as that segment completes, and a new press waits until then.
-     */
     private fun reconcile() {
         if (inFlight) return
         if (!strokeActive) {
@@ -172,7 +199,6 @@ class InputAccessibilityService : AccessibilityService() {
         send(s, false)
     }
 
-    /* Send the next segment of the live stroke toward the latest pointer position. */
     private fun pump(force: Boolean) {
         val s = cur ?: return
         if (!strokeActive || inFlight) return
@@ -208,7 +234,6 @@ class InputAccessibilityService : AccessibilityService() {
                     inFlight = false
                     if (last) { cur = null; strokeActive = false }
                     reconcile()
-                    // keep a held finger alive even when the pointer is still
                     if (strokeActive && !inFlight) main.postDelayed(idleTick, 80)
                 }
                 override fun onCancelled(d: GestureDescription?) {
@@ -221,7 +246,6 @@ class InputAccessibilityService : AccessibilityService() {
         if (!ok) { log("dispatch refused"); resetStroke() }
     }
 
-    /* The system never answered a segment: ignore it and try to release the finger. */
     private fun onWatchdog() {
         log("gesture callback timeout")
         gen++
@@ -232,7 +256,7 @@ class InputAccessibilityService : AccessibilityService() {
     // ---- wheel -----------------------------------------------------------
 
     fun scroll(amount: Int, horizontal: Boolean) = main.post {
-        // 120 units per wheel notch; positive = wheel up = content moves down = finger swipes down
+        refreshSize()
         val k = si(AppSettings.SCROLL, 100) / 100f
         val notches = amount / 120f
         val d = (notches * 0.18f * k * (if (horizontal) sw else sh)).coerceIn(-0.5f * sh, 0.5f * sh)

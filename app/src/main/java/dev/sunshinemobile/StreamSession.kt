@@ -48,6 +48,7 @@ object StreamSession {
 class RtspServer {
     private var server: ServerSocket? = null
     @Volatile private var running = false
+    @Volatile var onAnnounce: ((LaunchSession) -> Unit)? = null
 
     fun start() {
         running = true
@@ -156,10 +157,11 @@ class RtspServer {
                     SessionLog.add("  SDP $line")
                 }
                 session?.announce = args
+                session?.let { onAnnounce?.invoke(it) }
                 reply(out, 200, "OK", cseq)
             }
             "PLAY" -> {
-                SessionLog.add("RTSP PLAY (video not implemented yet)")
+                SessionLog.add("RTSP PLAY OK")
                 reply(out, 200, "OK", cseq)
             }
             else -> reply(out, 404, "NOT FOUND", cseq)
