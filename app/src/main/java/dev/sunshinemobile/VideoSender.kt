@@ -131,16 +131,17 @@ class VideoSender(private val bindPort: Int) : UdpProbe(bindPort, "video") {
                 if (count <= 0) break
                 for (x in 0 until count) {
                     val pkt = ByteArray(blockSize)
-                    val seq = (lowSeq + x) and 0xFFFF
+                    val pktSeq = (lowSeq + x) and 0xFFFFFF       // 24-bit streamPacketIndex
+                    val rtpSeq = pktSeq and 0xFFFF               // 16-bit RTP sequenceNumber
                     pkt[0] = 0x90.toByte()                       // RTP v2 + extension flag
-                    pkt[2] = (seq shr 8).toByte()
-                    pkt[3] = seq.toByte()
+                    pkt[2] = (rtpSeq shr 8).toByte()
+                    pkt[3] = rtpSeq.toByte()
                     pkt[4] = (ts shr 24).toByte()
                     pkt[5] = (ts shr 16).toByte()
                     pkt[6] = (ts shr 8).toByte()
                     pkt[7] = ts.toByte()
                     // bytes 12..15 reserved (zero)
-                    putLe32(pkt, 16, seq shl 8)                  // streamPacketIndex
+                    putLe32(pkt, 16, pktSeq shl 8)               // streamPacketIndex (24-bit)
                     putLe32(pkt, 20, frameIndex)                 // frameIndex
                     var flags = 0x01                             // contains picture data
                     if (x == 0) flags = flags or 0x04            // start of frame (block)
@@ -157,7 +158,7 @@ class VideoSender(private val bindPort: Int) : UdpProbe(bindPort, "video") {
                         LockSupport.parkNanos(if (isKey) 200_000L else 120_000L)
                     }
                 }
-                lowSeq = (lowSeq + count) and 0xFFFF
+                lowSeq = (lowSeq + count) and 0xFFFFFF
             }
         } catch (e: Exception) {
             if (sendErrors++ < 3) SessionLog.add("VIDEO send error: $e")
