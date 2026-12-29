@@ -14,8 +14,7 @@ import android.view.Surface
 
 /*
  * Captures the screen via MediaProjection and encodes it to H.264 with the
- * hardware MediaCodec. Supports dynamic resolution/FPS reconfiguration to match
- * the connected Moonlight client without stretching.
+ * hardware MediaCodec. Supports dynamic resolution/FPS/bitrate updates.
  */
 class ScreenEncoder(
     private val projection: MediaProjection,
@@ -23,7 +22,7 @@ class ScreenEncoder(
     initialHeight: Int,
     private val dpi: Int,
     initialFps: Int,
-    private val bitrate: Int,
+    initialBitrate: Int,
     private val onFrame: (data: ByteArray, keyFrame: Boolean, ptsUs: Long) -> Unit
 ) {
     @Volatile var width: Int = initialWidth
@@ -31,6 +30,8 @@ class ScreenEncoder(
     @Volatile var height: Int = initialHeight
         private set
     @Volatile var fps: Int = initialFps
+        private set
+    @Volatile var bitrate: Int = initialBitrate
         private set
 
     private val lock = Any()
@@ -44,11 +45,13 @@ class ScreenEncoder(
         if (codec != null) return@synchronized
         val (w, h) = alignSize(width, height)
         val f = fps.coerceIn(15, 120)
+        val br = bitrate.coerceIn(500_000, 50_000_000)
         width = w
         height = h
         fps = f
+        bitrate = br
 
-        val (c, surface) = createAndStartCodec(w, h, f)
+        val (c, surface) = createAndStartCodec(w, h, f, br)
         codec = c
 
         if (!callbackRegistered) {
@@ -74,22 +77,35 @@ class ScreenEncoder(
 
         running = true
         thread = Thread({ drainLoop(c) }, "encoder-drain").also { it.start() }
-        Log.i(TAG, "Encoder started ${w}x$h@$f ${bitrate / 1000}kbps")
+        Log.i(TAG, "Encoder started ${w}x$h@$f ${br / 1000}kbps")
+    }
+
+    /* Dynamically adjust encoder bitrate without restarting MediaCodec. */
+    fun setBitrate(newBitrate: Int) {
+        val clamped = newBitrate.coerceIn(500_000, 50_000_000)
+        if (clamped == bitrate) return
+        bitrate = clamped
+        val c = codec ?: return
+        val b = Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, clamped) }
+        try { c.setParameters(b) } catch (e: Exception) { Log.w(TAG, "bitrate change failed", e) }
     }
 
     /* Resize VirtualDisplay and recreate MediaCodec to match Moonlight's negotiated stream mode. */
-    fun reconfigure(reqWidth: Int, reqHeight: Int, reqFps: Int): Boolean = synchronized(lock) {
+    fun reconfigure(reqWidth: Int, reqHeight: Int, reqFps: Int, reqBitrate: Int = bitrate): Boolean = synchronized(lock) {
         val vd = display ?: return@synchronized false
         val (w, h) = alignSize(reqWidth, reqHeight)
         val f = reqFps.coerceIn(15, 120)
+        val br = reqBitrate.coerceIn(500_000, 50_000_000)
         if (w == width && h == height && f == fps && codec != null) {
+            if (br != bitrate) setBitrate(br)
             requestKeyFrame()
             return@synchronized false
         }
 
         stopCodecLocked()
 
-        val (c, surface) = createAndStartCodec(w, h, f)
+        bitrate = br
+        val (c, surface) = createAndStartCodec(w, h, f, br)
         codec = c
         width = w
         height = h
@@ -100,7 +116,7 @@ class ScreenEncoder(
 
         running = true
         thread = Thread({ drainLoop(c) }, "encoder-drain").also { it.start() }
-        Log.i(TAG, "Encoder reconfigured ${w}x$h@$f ${bitrate / 1000}kbps")
+        Log.i(TAG, "Encoder reconfigured ${w}x$h@$f ${br / 1000}kbps")
         true
     }
 
@@ -136,12 +152,13 @@ class ScreenEncoder(
         return w to h
     }
 
-    private fun createAndStartCodec(w: Int, h: Int, f: Int): Pair<MediaCodec, Surface> {
+    private fun createAndStartCodec(w: Int, h: Int, f: Int, br: Int): Pair<MediaCodec, Surface> {
         val primary = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+            setInteger(MediaFormat.KEY_BIT_RATE, br)
             setInteger(MediaFormat.KEY_FRAME_RATE, f)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            // Avoid periodic 1-second keyframe spikes on Wi-Fi; Moonlight requests IDRs when needed.
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 30)
             setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
             setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
             setInteger(MediaFormat.KEY_LATENCY, 1)
@@ -159,9 +176,9 @@ class ScreenEncoder(
             Log.w(TAG, "Primary encoder config failed for ${w}x$h@$f, retrying minimal format", e)
             val fallback = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                setInteger(MediaFormat.KEY_BIT_RATE, br)
                 setInteger(MediaFormat.KEY_FRAME_RATE, f)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 30)
                 setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
             }
             c.configure(fallback, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -193,7 +210,6 @@ class ScreenEncoder(
                     config = bytes
                 } else {
                     val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
-                    // Prepend SPS/PPS to keyframes so a client can start decoding anywhere.
                     val out = if (key && config != null) config + bytes else bytes
                     onFrame(out, key, info.presentationTimeUs)
                 }
