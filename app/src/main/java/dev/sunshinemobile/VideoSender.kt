@@ -4,11 +4,11 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.net.SocketAddress
+import java.util.concurrent.locks.LockSupport
 
 /*
  * Owns UDP 47998. Learns the client's address from its ping packets, then sends
- * H.264 frames in Sunshine's NV_VIDEO_PACKET + RTP layout.
- * FEC percentage is 0 for now (no parity packets): fine on a clean LAN.
+ * H.264 frames in Sunshine's NV_VIDEO_PACKET + RTP layout with smooth pacing and WMM Video QoS.
  */
 class VideoSender(private val bindPort: Int) : UdpProbe(bindPort, "video") {
     @Volatile private var active = false
@@ -34,7 +34,12 @@ class VideoSender(private val bindPort: Int) : UdpProbe(bindPort, "video") {
         active = true
         Thread({
             try {
-                val s = DatagramSocket(null).apply { reuseAddress = true; bind(InetSocketAddress(bindPort)) }
+                val s = DatagramSocket(null).apply {
+                    reuseAddress = true
+                    sendBufferSize = 512 * 1024
+                    try { trafficClass = 0xA0 } catch (_: Exception) {} // WMM Video QoS
+                    bind(InetSocketAddress(bindPort))
+                }
                 udp = s
                 SessionLog.add("VIDEO socket bound on $bindPort")
                 val buf = ByteArray(2048)
@@ -146,9 +151,10 @@ class VideoSender(private val bindPort: Int) : UdpProbe(bindPort, "video") {
                     putLe32(pkt, 28, (x shl 12) or (count shl 22)) // fecInfo, 0% parity
                     System.arraycopy(body, (first + x) * chunk, pkt, 32, chunk)
                     s.send(DatagramPacket(pkt, pkt.size, dst))
-                    if (++burst >= 16) {
+                    // Smooth micro-pacing prevents router/Wi-Fi queue drops on 2-hop links.
+                    if (n > 4 && ++burst >= 2) {
                         burst = 0
-                        try { Thread.sleep(1) } catch (_: InterruptedException) {}
+                        LockSupport.parkNanos(if (isKey) 200_000L else 120_000L)
                     }
                 }
                 lowSeq = (lowSeq + count) and 0xFFFF
