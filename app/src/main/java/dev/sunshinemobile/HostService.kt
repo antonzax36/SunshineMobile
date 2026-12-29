@@ -11,12 +11,17 @@ import android.media.projection.MediaProjectionManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Log
 
 class HostService : Service() {
     private var encoder: ScreenEncoder? = null
     private var wifiLock: WifiManager.WifiLock? = null
     @Volatile private var lastIdrAt = 0L
+    @Volatile private var lastIdrRequestAt = 0L
+    @Volatile private var idrBurstCount = 0
+    @Volatile private var targetBitrate = 20_000_000
+    @Volatile private var currentBitrate = 20_000_000
     private val nsd by lazy { NsdAdvertiser(this) }
     private val http by lazy { GameStreamServer(this) }
 
@@ -39,34 +44,72 @@ class HostService : Service() {
 
         val dm = resources.displayMetrics
         val defaultFps = AppSettings.int(this, AppSettings.FPS, 60)
-        val bitrate = AppSettings.int(this, AppSettings.BITRATE, 20) * 1_000_000
+        val defaultBitrate = AppSettings.int(this, AppSettings.BITRATE, 20) * 1_000_000
+        targetBitrate = defaultBitrate
+        currentBitrate = defaultBitrate
 
-        // Start in standard 16:9 landscape; automatically reconfigures to match Moonlight's requested mode.
-        val enc = ScreenEncoder(projection, 1920, 1080, dm.densityDpi, defaultFps, bitrate) { bytes, key, ptsUs ->
+        val enc = ScreenEncoder(projection, 1920, 1080, dm.densityDpi, defaultFps, defaultBitrate) { bytes, key, ptsUs ->
             stats.frames++; stats.bytes += bytes.size; if (key) stats.keyFrames++
             http.video.sendFrame(bytes, key, ptsUs)
+
+            // Smoothly restore bitrate once IDR requests have stopped for 3+ seconds.
+            if (currentBitrate < targetBitrate && stats.frames % 60L == 0L) {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastIdrRequestAt >= 3000L) {
+                    val next = minOf(targetBitrate, (currentBitrate * 5) / 4 + 250_000)
+                    currentBitrate = next
+                    encoder?.setBitrate(next)
+                    if (next == targetBitrate) {
+                        idrBurstCount = 0
+                        SessionLog.add("VIDEO bitrate restored to ${next / 1000} kbps")
+                    }
+                }
+            }
         }.also { it.start() }
         encoder = enc
         stats = Stats(enc.width, enc.height)
 
         http.onSessionStart = { s ->
-            applyStreamConfig(s.width, s.height, s.fps)
+            applyStreamConfig(s.width, s.height, s.fps, targetBitrate)
         }
         http.onSessionAnnounce = { s ->
-            val pktSize = s.announce["x-nv-video[0].packetSize"]?.toIntOrNull()
+            val pktSize = s.announce["x-nv-video[0].packetSize"]?.trim()?.toIntOrNull()
             if (pktSize != null && pktSize in 512..1500) {
                 http.video.packetSize = pktSize
             }
-            val w = s.announce["x-nv-video[0].clientViewportWd"]?.toIntOrNull() ?: s.width
-            val h = s.announce["x-nv-video[0].clientViewportHt"]?.toIntOrNull() ?: s.height
-            val fps = s.announce["x-nv-video[0].maxFPS"]?.toIntOrNull() ?: s.fps
-            applyStreamConfig(w, h, fps)
+            val w = s.announce["x-nv-video[0].clientViewportWd"]?.trim()?.toIntOrNull() ?: s.width
+            val h = s.announce["x-nv-video[0].clientViewportHt"]?.trim()?.toIntOrNull() ?: s.height
+            val fps = s.announce["x-nv-video[0].maxFPS"]?.trim()?.toIntOrNull() ?: s.fps
+            val clientKbps = s.announce["x-ml-video.configuredBitrateKbps"]?.trim()?.toIntOrNull()
+                ?: s.announce["x-nv-video[0].initialBitrateKbps"]?.trim()?.toIntOrNull()
+            val bitrateBps = if (clientKbps != null && clientKbps > 0) {
+                (clientKbps * 1000).coerceIn(500_000, 50_000_000)
+            } else {
+                AppSettings.int(this, AppSettings.BITRATE, 20) * 1_000_000
+            }
+            targetBitrate = bitrateBps
+            currentBitrate = bitrateBps
+            idrBurstCount = 0
+            applyStreamConfig(w, h, fps, bitrateBps)
             http.audio.onAnnounce(s)
         }
         http.video.onClientReady = { encoder?.requestKeyFrame() }
         http.control.onIdrRequest = {
-            val now = android.os.SystemClock.elapsedRealtime()
-            if (now - lastIdrAt >= 500) { lastIdrAt = now; encoder?.requestKeyFrame() }
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastIdrRequestAt > 3000L) idrBurstCount = 0
+            lastIdrRequestAt = now
+            idrBurstCount++
+            if (now - lastIdrAt >= 1000L) {
+                lastIdrAt = now
+                // Drop bitrate temporarily during packet loss so the recovery keyframe fits cleanly.
+                if (idrBurstCount >= 3 && currentBitrate > 1_500_000) {
+                    val reduced = maxOf(1_500_000, (currentBitrate * 2) / 3)
+                    currentBitrate = reduced
+                    encoder?.setBitrate(reduced)
+                    SessionLog.add("VIDEO packet loss: lowering bitrate to ${reduced / 1000} kbps")
+                }
+                encoder?.requestKeyFrame()
+            }
         }
 
         try {
@@ -84,15 +127,18 @@ class HostService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun applyStreamConfig(reqW: Int, reqH: Int, reqFps: Int) {
+    private fun applyStreamConfig(reqW: Int, reqH: Int, reqFps: Int, reqBitrate: Int) {
         val enc = encoder ?: return
         if (reqW <= 0 || reqH <= 0) return
         val targetFps = if (reqFps > 0) reqFps else AppSettings.int(this, AppSettings.FPS, 60)
-        if (enc.reconfigure(reqW, reqH, targetFps)) {
-            stats.width = enc.width
-            stats.height = enc.height
-            lastIdrAt = 0L
-            SessionLog.add("VIDEO stream resized to ${enc.width}x${enc.height}@${enc.fps}")
+        val changed = enc.reconfigure(reqW, reqH, targetFps, reqBitrate)
+        stats.width = enc.width
+        stats.height = enc.height
+        lastIdrAt = 0L
+        if (changed) {
+            SessionLog.add("VIDEO stream resized to ${enc.width}x${enc.height}@${enc.fps} ${enc.bitrate / 1000} kbps")
+        } else {
+            SessionLog.add("VIDEO bitrate set to ${enc.bitrate / 1000} kbps")
         }
     }
 
