@@ -22,9 +22,7 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /*
- * Owns UDP 48000. Captures playback audio (AudioPlaybackCapture), encodes stereo Opus
- * and sends RTP (PT 97). Matches Moonlight's negotiated encryption mode:
- * plaintext when encryptionEnabled bit 4 is 0, AES-128-CBC when bit 4 is set.
+ * Owns UDP 48000. Supports on-demand start/stop of AudioPlaybackCapture for Android TV standby.
  */
 class AudioSender(private val bindPort: Int, private val ctx: Context) : UdpProbe(bindPort, "audio") {
     @Volatile private var active = false
@@ -40,6 +38,19 @@ class AudioSender(private val bindPort: Int, private val ctx: Context) : UdpProb
         val enc = session.announce["x-ss-general.encryptionEnabled"]?.trim()?.toIntOrNull() ?: 0
         SessionLog.add("AUDIO negotiated encryptionEnabled=$enc (encrypt=${(enc and 4) != 0})")
         resetSeq = true
+    }
+
+    fun attachProjection(mp: MediaProjection) {
+        projection = mp
+        if (client != null) ensureCapture()
+    }
+
+    fun detachProjection() {
+        captureRun = false
+        client = null
+        projection = null
+        val t = synchronized(this) { val cur = capture; capture = null; cur }
+        try { t?.join(500) } catch (_: Exception) {}
     }
 
     override fun start() {
@@ -74,8 +85,7 @@ class AudioSender(private val bindPort: Int, private val ctx: Context) : UdpProb
 
     override fun stop() {
         active = false
-        captureRun = false
-        client = null
+        detachProjection()
         try { udp?.close() } catch (_: Exception) {}
     }
 
@@ -86,8 +96,7 @@ class AudioSender(private val bindPort: Int, private val ctx: Context) : UdpProb
             return
         }
         if (capture?.isAlive == true) return
-        val mp = projection
-        if (mp == null) { SessionLog.add("AUDIO no screen-capture permission yet"); return }
+        val mp = projection ?: return
         captureRun = true
         capture = Thread({ captureLoop(mp) }, "audio-capture").also { it.start() }
     }
@@ -101,12 +110,12 @@ class AudioSender(private val bindPort: Int, private val ctx: Context) : UdpProb
     private fun captureLoop(mp: MediaProjection) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         if (ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            SessionLog.add("AUDIO: microphone/record-audio permission not granted (allow it in app settings)")
+            SessionLog.add("AUDIO: RECORD_AUDIO permission not granted")
             return
         }
         val ms = packetMs()
-        val frame = 48 * ms              // samples per channel (240 for 5ms @ 48kHz)
-        val shorts = frame * 2           // interleaved stereo
+        val frame = 48 * ms
+        val shorts = frame * 2
         var rec: AudioRecord? = null
         try {
             val cfg = AudioPlaybackCaptureConfiguration.Builder(mp)
@@ -141,7 +150,7 @@ class AudioSender(private val bindPort: Int, private val ctx: Context) : UdpProb
             var keySpec: SecretKeySpec? = null
 
             rec.startRecording()
-            SessionLog.add("AUDIO capture started: ${ms}ms Opus frames, ${AppSettings.int(ctx, AppSettings.AUDIO_KBPS, 96)} kbps")
+            SessionLog.add("AUDIO capture started: ${ms}ms Opus, ${AppSettings.int(ctx, AppSettings.AUDIO_KBPS, 96)} kbps")
 
             val pcm = ShortArray(shorts)
             val opus = ByteArray(1275)
@@ -149,7 +158,6 @@ class AudioSender(private val bindPort: Int, private val ctx: Context) : UdpProb
             var seq = 0
             var ts = 0
             var sent = 0L
-            var phase = 0.0
             var peak = 0
             while (captureRun && active) {
                 var got = 0
@@ -159,14 +167,6 @@ class AudioSender(private val bindPort: Int, private val ctx: Context) : UdpProb
                     got += n
                 }
                 if (!captureRun) break
-                if (AppSettings.bool(ctx, AppSettings.AUDIO_TEST, false)) {
-                    for (i in 0 until frame) {
-                        val v = (Math.sin(phase) * 8000).toInt().toShort()
-                        pcm[2 * i] = v; pcm[2 * i + 1] = v
-                        phase += 2.0 * Math.PI * 440.0 / 48000.0
-                        if (phase > 2.0 * Math.PI) phase -= 2.0 * Math.PI
-                    }
-                }
                 for (x in pcm) { val a = if (x < 0) -x.toInt() else x.toInt(); if (a > peak) peak = a }
                 val len = enc.encode(pcm, 0, frame, opus, 0, opus.size)
                 if (len <= 0) continue
@@ -216,7 +216,7 @@ class AudioSender(private val bindPort: Int, private val ctx: Context) : UdpProb
                 ts += frame
                 sent++
                 if (sent == 1L || sent % 1000 == 0L) {
-                    SessionLog.add("AUDIO packets sent: $sent, loudest sample since last = $peak (0 = silence)")
+                    SessionLog.add("AUDIO packets sent: $sent, peak=$peak")
                     peak = 0
                 }
             }
