@@ -22,17 +22,11 @@ import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.X509TrustManager
 
-/* The PIN the user types into the app; the pairing request waits on this. */
 object PairingState {
     @Volatile var waiting: CompletableFuture<String>? = null
     fun submit(pin: String) { waiting?.complete(pin) }
 }
 
-/*
- * GameStream-compatible control server:
- *  - HTTP  47989: /serverinfo, /pair (steps 1-4), /unpair
- *  - HTTPS 47984: /serverinfo, /pair (final check), /applist, /launch, /resume
- */
 class GameStreamServer(private val ctx: Context) {
     private val id = Identity.load(ctx)
     private val prefs = ctx.getSharedPreferences("host", Context.MODE_PRIVATE)
@@ -43,6 +37,7 @@ class GameStreamServer(private val ctx: Context) {
 
     @Volatile var onSessionStart: ((LaunchSession) -> Unit)? = null
     @Volatile var onSessionAnnounce: ((LaunchSession) -> Unit)? = null
+    @Volatile var onSessionStop: (() -> Unit)? = null
 
     private val rtsp = RtspServer().also {
         it.onAnnounce = { s -> onSessionAnnounce?.invoke(s) }
@@ -102,7 +97,6 @@ class GameStreamServer(private val ctx: Context) {
         }
         val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
         kmf.init(ks, charArrayOf())
-        // Accept any client cert at the TLS layer; we check it against the paired list per request.
         val trustAll = object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
             override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
@@ -161,12 +155,17 @@ class GameStreamServer(private val ctx: Context) {
             "/unpair" -> { prefs.edit().remove("paired:$uid").apply(); xml("") }
             "/applist" ->
                 if (tls && peer != null && isPaired(peer))
-                    xml("<App><IsHdrSupported>0</IsHdrSupported><AppTitle>Phone Screen</AppTitle><ID>1</ID></App>")
+                    xml("<App><IsHdrSupported>0</IsHdrSupported><AppTitle>Google TV</AppTitle><ID>1</ID></App>")
                 else xml("", 401, "Not paired")
             "/launch", "/resume" ->
                 if (tls && peer != null && isPaired(peer)) launch(uid, q, host, path == "/resume")
                 else xml("", 401, "Not paired")
-            "/cancel" -> { StreamSession.current = null; SessionLog.add("Session cancelled"); xml("<cancel>1</cancel>") }
+            "/cancel" -> {
+                StreamSession.current = null
+                SessionLog.add("Session cancelled -> standby")
+                onSessionStop?.invoke()
+                xml("<cancel>1</cancel>")
+            }
             else -> xml("", 404, "Not found")
         }
     }
@@ -176,7 +175,6 @@ class GameStreamServer(private val ctx: Context) {
         return if (a is Inet4Address) a.hostAddress ?: localIp() else localIp()
     }
 
-    /* /launch and /resume: remember the session keys, point Moonlight at our RTSP port. */
     private fun launch(uid: String, q: Map<String, String>, host: String, resume: Boolean): String {
         SessionLog.add((if (resume) "RESUME " else "LAUNCH ") + q.filterKeys { it != "rikey" })
         val rikey = q["rikey"]
@@ -194,14 +192,11 @@ class GameStreamServer(private val ctx: Context) {
             connectData = java.nio.ByteBuffer.wrap(Crypto.random(4)).int.toLong() and 0xFFFFFFFFL
         )
         StreamSession.current = session
-        // The /launch rikey is also the AES key for the legacy control-stream crypto.
         ControlCrypto.setKey(session.rikey)
         onSessionStart?.invoke(session)
         val url = "<sessionUrl0>rtsp://$host:${RtspServer.PORT}</sessionUrl0>"
         return xml(if (resume) "$url<resume>1</resume>" else "$url<gamesession>1</gamesession>")
     }
-
-    // ---- pairing -----------------------------------------------------------
 
     private fun pair(uid: String, q: Map<String, String>, tls: Boolean, peer: X509Certificate?): String = when {
         q["phrase"] == "getservercert" -> pairStep1(uid, q)
@@ -213,7 +208,6 @@ class GameStreamServer(private val ctx: Context) {
         else -> xml("<paired>0</paired>")
     }
 
-    /* Client sends its cert + salt. We wait for the user to type the PIN shown in Moonlight. */
     private fun pairStep1(uid: String, q: Map<String, String>): String {
         val salt = Crypto.unhex(q["salt"] ?: return xml("<paired>0</paired>"))
         val clientCert = Identity.parseCert(Crypto.unhex(q["clientcert"] ?: return xml("<paired>0</paired>")))
@@ -259,7 +253,7 @@ class GameStreamServer(private val ctx: Context) {
         val sig = data.copyOfRange(16, data.size)
         val expected = Crypto.sha256(s.serverChallenge + s.clientCert.signature + secret)
         val ok = expected.contentEquals(s.clientHash) && Crypto.verifyData(s.clientCert, secret, sig)
-        if (!ok) return xml("<paired>0</paired>") // wrong PIN or bad signature
+        if (!ok) return xml("<paired>0</paired>")
         prefs.edit().putString("paired:$uid", Base64.encodeToString(s.clientCert.encoded, Base64.NO_WRAP)).apply()
         Log.i(TAG, "Paired with $uid")
         return xml("<paired>1</paired>")
@@ -272,8 +266,6 @@ class GameStreamServer(private val ctx: Context) {
             k.startsWith("paired:") && v is String &&
                 try { Base64.decode(v, Base64.NO_WRAP).contentEquals(cert.encoded) } catch (_: Exception) { false }
         }
-
-    // ---- serverinfo --------------------------------------------------------
 
     private fun serverInfo(paired: Boolean): String {
         val uid = prefs.getString("uid", null) ?: java.util.UUID.randomUUID().toString()
