@@ -1,28 +1,28 @@
 package dev.sunshinemobile
 
+import android.os.SystemClock
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.net.SocketAddress
+import java.net.SocketTimeoutException
 import java.util.concurrent.locks.LockSupport
 
 /*
- * Owns UDP 47998. Learns the client's address from its ping packets, then sends
- * H.264 frames in Sunshine's NV_VIDEO_PACKET + RTP layout with smooth pacing and WMM Video QoS.
+ * Owns UDP 47998. Sends H.264 frames in Sunshine's NV_VIDEO_PACKET + RTP layout
+ * (24-bit streamPacketIndex, WMM Video QoS) and watches Moonlight's 500ms pings
+ * to automatically return Google TV to standby 5s after disconnect.
  */
 class VideoSender(private val bindPort: Int) : UdpProbe(bindPort, "video") {
     @Volatile private var active = false
     private var udp: DatagramSocket? = null
     @Volatile private var client: SocketAddress? = null
+    @Volatile private var lastPingAt = 0L
 
-    /* From the ANNOUNCE SDP (x-nv-video[0].packetSize). Moonlight sent 1392. */
     @Volatile var packetSize = 1392
-
-    /* SPS+PPS in Annex B (with start codes), prepended to key frames that lack them. */
     @Volatile var codecConfig: ByteArray? = null
-
-    /* Called when the client's first ping arrives (a good time to request a key frame). */
     @Volatile var onClientReady: (() -> Unit)? = null
+    @Volatile var onClientTimeout: (() -> Unit)? = null
 
     private var frameIndex = 1
     private var lowSeq = 0
@@ -36,36 +36,55 @@ class VideoSender(private val bindPort: Int) : UdpProbe(bindPort, "video") {
             try {
                 val s = DatagramSocket(null).apply {
                     reuseAddress = true
+                    soTimeout = 1000
                     sendBufferSize = 512 * 1024
-                    try { trafficClass = 0xA0 } catch (_: Exception) {} // WMM Video QoS
+                    try { trafficClass = 0xA0 } catch (_: Exception) {}
                     bind(InetSocketAddress(bindPort))
                 }
                 udp = s
                 SessionLog.add("VIDEO socket bound on $bindPort")
                 val buf = ByteArray(2048)
                 while (active) {
-                    val p = DatagramPacket(buf, buf.size)
-                    s.receive(p)
-                    pings++
-                    val from = p.socketAddress
-                    if (client != from) {
-                        synchronized(this) {
-                            client = from
-                            frameIndex = 1
-                            lowSeq = 0
+                    try {
+                        val p = DatagramPacket(buf, buf.size)
+                        s.receive(p)
+                        pings++
+                        lastPingAt = SystemClock.elapsedRealtime()
+                        val from = p.socketAddress
+                        if (client != from) {
+                            synchronized(this) {
+                                client = from
+                                frameIndex = 1
+                                lowSeq = 0
+                                frames = 0
+                            }
+                            SessionLog.add("VIDEO client is ${p.address.hostAddress}:${p.port}")
+                            onClientReady?.invoke()
                         }
-                        SessionLog.add("VIDEO client is ${p.address.hostAddress}:${p.port}")
-                        onClientReady?.invoke()
-                    }
-                    if (pings <= 3) {
-                        SessionLog.add("UDP video ping #$pings len=${p.length} " +
-                            Crypto.hex(buf.copyOf(minOf(p.length, 24))))
+                        if (pings <= 3) {
+                            SessionLog.add("UDP video ping #$pings len=${p.length} " +
+                                Crypto.hex(buf.copyOf(minOf(p.length, 24))))
+                        }
+                    } catch (_: SocketTimeoutException) {
+                        if (client != null && SystemClock.elapsedRealtime() - lastPingAt >= 5000L) {
+                            synchronized(this) { client = null }
+                            SessionLog.add("VIDEO client disconnected -> standby")
+                            onClientTimeout?.invoke()
+                        }
                     }
                 }
             } catch (e: Exception) {
                 if (active) SessionLog.add("VIDEO error: $e")
             }
         }, "video-udp").start()
+    }
+
+    @Synchronized
+    fun clearClient() {
+        client = null
+        frameIndex = 1
+        lowSeq = 0
+        frames = 0
     }
 
     override fun stop() {
@@ -89,7 +108,6 @@ class VideoSender(private val bindPort: Int) : UdpProbe(bindPort, "video") {
         return false
     }
 
-    /* Send one encoded frame (Annex B). Safe to call from the encoder thread. */
     @Synchronized
     fun sendFrame(frame: ByteArray, isKey: Boolean, ptsUs: Long) {
         val dst = client ?: return
@@ -98,12 +116,11 @@ class VideoSender(private val bindPort: Int) : UdpProbe(bindPort, "video") {
         val cfg = codecConfig
         val prefix = if (isKey && cfg != null && !startsWithSps(frame)) cfg else ByteArray(0)
 
-        val chunk = packetSize - 16          // payload bytes per packet
-        val blockSize = packetSize + 16      // full UDP datagram size
+        val chunk = packetSize - 16
+        val blockSize = packetSize + 16
         val total = 8 + prefix.size + frame.size
         val n = (total + chunk - 1) / chunk
 
-        // 8-byte frame header + data, zero padded to a whole number of packets
         val body = ByteArray(n * chunk)
         body[0] = 0x01
         body[3] = (if (isKey) 2 else 1).toByte()
@@ -121,7 +138,7 @@ class VideoSender(private val bindPort: Int) : UdpProbe(bindPort, "video") {
             return
         }
         val perBlock = (n + blocks - 1) / blocks
-        val ts = ((ptsUs * 9L) / 100L).toInt()   // 90 kHz RTP clock
+        val ts = ((ptsUs * 9L) / 100L).toInt()
 
         var burst = 0
         try {
@@ -131,28 +148,26 @@ class VideoSender(private val bindPort: Int) : UdpProbe(bindPort, "video") {
                 if (count <= 0) break
                 for (x in 0 until count) {
                     val pkt = ByteArray(blockSize)
-                    val pktSeq = (lowSeq + x) and 0xFFFFFF       // 24-bit streamPacketIndex
-                    val rtpSeq = pktSeq and 0xFFFF               // 16-bit RTP sequenceNumber
-                    pkt[0] = 0x90.toByte()                       // RTP v2 + extension flag
+                    val pktSeq = (lowSeq + x) and 0xFFFFFF
+                    val rtpSeq = pktSeq and 0xFFFF
+                    pkt[0] = 0x90.toByte()
                     pkt[2] = (rtpSeq shr 8).toByte()
                     pkt[3] = rtpSeq.toByte()
                     pkt[4] = (ts shr 24).toByte()
                     pkt[5] = (ts shr 16).toByte()
                     pkt[6] = (ts shr 8).toByte()
                     pkt[7] = ts.toByte()
-                    // bytes 12..15 reserved (zero)
-                    putLe32(pkt, 16, pktSeq shl 8)               // streamPacketIndex (24-bit)
-                    putLe32(pkt, 20, frameIndex)                 // frameIndex
-                    var flags = 0x01                             // contains picture data
-                    if (x == 0) flags = flags or 0x04            // start of frame (block)
-                    if (x == count - 1) flags = flags or 0x02    // end of frame (block)
+                    putLe32(pkt, 16, pktSeq shl 8)
+                    putLe32(pkt, 20, frameIndex)
+                    var flags = 0x01
+                    if (x == 0) flags = flags or 0x04
+                    if (x == count - 1) flags = flags or 0x02
                     pkt[24] = flags.toByte()
-                    pkt[26] = 0x10                               // multiFecFlags
+                    pkt[26] = 0x10
                     pkt[27] = ((b shl 4) or ((blocks - 1) shl 6)).toByte()
-                    putLe32(pkt, 28, (x shl 12) or (count shl 22)) // fecInfo, 0% parity
+                    putLe32(pkt, 28, (x shl 12) or (count shl 22))
                     System.arraycopy(body, (first + x) * chunk, pkt, 32, chunk)
                     s.send(DatagramPacket(pkt, pkt.size, dst))
-                    // Smooth micro-pacing prevents router/Wi-Fi queue drops on 2-hop links.
                     if (n > 4 && ++burst >= 2) {
                         burst = 0
                         LockSupport.parkNanos(if (isKey) 200_000L else 120_000L)
